@@ -33,7 +33,7 @@ class SettingsDockWidget(QDockWidget):
     # Default models for each provider
     DEFAULT_MODELS = {
         "ollama": "llama3.1",
-        "claude": "claude-sonnet-4-5-20250929",
+        "claude": "claude-sonnet-5-5",
         "openai": "gpt-4o",
         "gemini": "gemini-3-flash",
         "bedrock": "anthropic.claude-sonnet-4-5-20250929-v1:0",
@@ -219,9 +219,9 @@ class SettingsDockWidget(QDockWidget):
             ),
             "claude": (
                 "Claude is Anthropic's AI assistant.\n\n"
-                "1. Get an API key from https://console.anthropic.com\n"
+                "1. Get an API key from https://platform.claude.com\n"
                 "2. Enter your API key above\n"
-                "3. Recommended model: claude-sonnet-4-5-20250929"
+                "3. Recommended model: claude-sonnet-5-5"
             ),
             "openai": (
                 "OpenAI provides GPT models.\n\n"
@@ -334,6 +334,22 @@ class SettingsDockWidget(QDockWidget):
 
         return widget
 
+    @staticmethod
+    def _log_warning(message: str) -> None:
+        """Write a warning to the QGIS log panel under this plugin's tab.
+
+        Args:
+            message: Text to log.
+        """
+        try:
+            from qgis.core import Qgis, QgsMessageLog
+
+            QgsMessageLog.logMessage(
+                message, "Whitebox AI Agent", Qgis.MessageLevel.Warning
+            )
+        except Exception:  # nosec B110 - logging must never break the dialog
+            pass
+
     def _test_connection(self, provider: str):
         """Test connection to the specified provider."""
         from ..core.llm_client import LLMClient
@@ -376,11 +392,14 @@ class SettingsDockWidget(QDockWidget):
                     f"Successfully connected to {provider.capitalize()}!",
                 )
             else:
+                reason = client.last_error or "Unknown error"
+                self._log_warning(
+                    f"Test connection to {provider} ({client.model}) failed: {reason}"
+                )
                 QMessageBox.warning(
                     self,
                     "Test Connection",
-                    f"Failed to connect to {provider.capitalize()}.\n"
-                    "Please check your settings.",
+                    f"Failed to connect to {provider.capitalize()}.\n\n" f"{reason}",
                 )
 
         except Exception as e:

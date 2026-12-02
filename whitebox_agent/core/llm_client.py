@@ -39,6 +39,111 @@ def _require_https_or_localhost(url: str) -> None:
     )
 
 
+# Matches current Claude model ids such as ``claude-opus-4-6``,
+# ``claude-sonnet-5-5`` or ``anthropic.claude-sonnet-4-5-20250929-v1:0``.
+# Legacy ids (``claude-3-7-sonnet``) don't match.
+_CLAUDE_MODEL_RE = re.compile(
+    r"claude-(opus|sonnet|haiku|fable|mythos)(?:-(\d+)(?:[-.](\d{1,2})(?!\d))?)?"
+)
+
+# Claude models that have been retired and now return an error. Settings saved
+# with one of these are moved to the current default model.
+RETIRED_CLAUDE_MODELS = {
+    "claude-sonnet-4-20250514",
+    "claude-sonnet-4-0",
+    "claude-sonnet-4-5-20250929",
+    "claude-sonnet-4-5",
+    "claude-3-7-sonnet-20250219",
+    "claude-3-7-sonnet-latest",
+    "claude-3-5-sonnet-20241022",
+    "claude-3-5-sonnet-latest",
+    "claude-3-5-haiku-20241022",
+    "claude-3-5-haiku-latest",
+}
+
+
+def claude_accepts_temperature(model: Optional[str]) -> bool:
+    """Return whether a Claude model accepts an explicit ``temperature``.
+
+    Claude Opus 4.7 and later, Sonnet 5 and later, Haiku 5 and later, and all
+    Fable and Mythos models reject sampling parameters (Sonnet 5.5 and Haiku
+    5.5 reject non-default values). Older models such as Opus 4.6, Sonnet 4.6
+    and Haiku 4.5 accept it.
+
+    Args:
+        model: Claude model id, optionally with a provider or region prefix.
+
+    Returns:
+        True when ``temperature`` can be sent for this model.
+    """
+    match = _CLAUDE_MODEL_RE.search(str(model or "").lower())
+    if not match:
+        return True
+    family, major, minor = match.groups()
+    if family in ("fable", "mythos") or major is None:
+        # Unversioned aliases point at recent models, which reject it.
+        return False
+    version = (int(major), int(minor or 0))
+    if family == "opus":
+        return version < (4, 7)
+    return version < (5, 0)
+
+
+def _claude_response_text(result: Dict[str, Any]) -> str:
+    """Join the text blocks of a Claude Messages API response.
+
+    Newer models can put a ``thinking`` block before the text, so the first
+    content block is not always the answer.
+
+    Args:
+        result: Decoded JSON body of a Messages API response.
+
+    Returns:
+        The concatenated text of all ``text`` blocks.
+
+    Raises:
+        ConnectionError: If the response holds no text, with the stop reason.
+    """
+    content = result.get("content") or []
+    text = "".join(
+        block.get("text", "")
+        for block in content
+        if isinstance(block, dict) and block.get("type") == "text"
+    )
+    if not text:
+        stop_reason = result.get("stop_reason")
+        hint = " Increase max_tokens." if stop_reason == "max_tokens" else ""
+        raise ConnectionError(
+            f"Claude returned no text (stop_reason: {stop_reason}).{hint}"
+        )
+    return text
+
+
+def _http_error_message(error: Exception) -> str:
+    """Describe an HTTP error with its status code and the API's message.
+
+    Args:
+        error: The ``urllib.error.HTTPError`` raised by ``urlopen``.
+
+    Returns:
+        A message such as ``HTTP 404: model: claude-x not found``.
+    """
+    status = getattr(error, "code", None)
+    detail = ""
+    try:
+        body = error.read().decode("utf-8", errors="replace")
+    except Exception:
+        body = ""
+    if body:
+        try:
+            parsed = json.loads(body)
+            err = parsed.get("error", parsed)
+            detail = err.get("message", "") if isinstance(err, dict) else str(err)
+        except (ValueError, AttributeError):
+            detail = body[:500]
+    return f"HTTP {status}: {detail or getattr(error, 'reason', '')}".strip()
+
+
 class LLMProvider(Enum):
     """Supported LLM providers."""
 
@@ -142,7 +247,7 @@ class LLMClient:
     # Default models for each provider (updated to latest as of Dec 2024)
     DEFAULT_MODELS = {
         LLMProvider.OLLAMA: "llama3.1",
-        LLMProvider.CLAUDE: "claude-sonnet-4-20250514",
+        LLMProvider.CLAUDE: "claude-sonnet-5-5",
         LLMProvider.OPENAI: "gpt-4o",
         LLMProvider.GEMINI: "gemini-2.5-flash-preview-05-20",
         LLMProvider.BEDROCK: "anthropic.claude-sonnet-4-20250514-v1:0",
@@ -157,7 +262,13 @@ class LLMClient:
         """
         self.config = config
         self.model = config.model or self.DEFAULT_MODELS.get(config.provider)
+        if (
+            config.provider == LLMProvider.CLAUDE
+            and str(self.model).lower() in RETIRED_CLAUDE_MODELS
+        ):
+            self.model = self.DEFAULT_MODELS[LLMProvider.CLAUDE]
         self._client = None
+        self.last_error: Optional[str] = None
 
     def send_message(
         self,
@@ -275,12 +386,13 @@ class LLMClient:
         payload = {
             "model": self.model,
             "max_tokens": self.config.max_tokens,
-            "temperature": self.config.temperature,
             "system": system,
             "messages": messages,
         }
+        if claude_accepts_temperature(self.model):
+            payload["temperature"] = self.config.temperature
 
-        url = f"{base_url}/v1/messages"
+        url = f"{base_url.rstrip('/')}/v1/messages"
         _require_https_or_localhost(url)
         data = json.dumps(payload).encode("utf-8")
         req = urllib.request.Request(
@@ -298,10 +410,9 @@ class LLMClient:
                 req, timeout=120
             ) as response:  # nosec B310 - scheme/host validated by _require_https_or_localhost above
                 result = json.loads(response.read().decode("utf-8"))
-                content = result.get("content", [])
-                if content and isinstance(content, list):
-                    return content[0].get("text", "")
-                return ""
+                return _claude_response_text(result)
+        except urllib.error.HTTPError as e:
+            raise ConnectionError(f"Claude API error ({_http_error_message(e)})")
         except urllib.error.URLError as e:
             raise ConnectionError(f"Failed to connect to Claude API: {e}")
 
@@ -470,8 +581,9 @@ class LLMClient:
             "max_tokens": self.config.max_tokens,
             "system": system,
             "messages": messages,
-            "temperature": self.config.temperature,
         }
+        if claude_accepts_temperature(self.model):
+            request_body["temperature"] = self.config.temperature
 
         try:
             response = client.invoke_model(
@@ -482,10 +594,7 @@ class LLMClient:
             )
 
             response_body = json.loads(response["body"].read())
-            content = response_body.get("content", [])
-            if content:
-                return content[0].get("text", "")
-            return ""
+            return _claude_response_text(response_body)
 
         except Exception as e:
             raise ConnectionError(f"Failed to connect to Bedrock API: {e}")
@@ -599,14 +708,21 @@ class LLMClient:
         """
         Test if the LLM connection is working.
 
+        On failure the reason is stored in ``last_error``.
+
         Returns:
             True if connection is successful, False otherwise.
         """
+        self.last_error = None
         try:
             result = self.send_message(
                 user_message='Respond with exactly: {"action": "explain", "text": "ok"}',
                 context="This is a connection test.",
             )
-            return "action" in result
-        except Exception:
+        except Exception as e:
+            self.last_error = str(e) or type(e).__name__
             return False
+        if "action" not in result:
+            self.last_error = f"Unexpected response from {self.model}: {result}"
+            return False
+        return True

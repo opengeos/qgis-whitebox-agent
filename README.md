@@ -56,7 +56,7 @@ Or manually copy the `whitebox_agent` folder to your QGIS plugins directory:
 
 ### Using Claude
 
-1. Get an API key from https://console.anthropic.com
+1. Get an API key from https://platform.claude.com
 2. In the plugin Settings panel, enter your API key
 3. Select "Claude" as the provider
 
