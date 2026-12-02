@@ -704,6 +704,20 @@ class LLMClient:
             base_url=base_url,
         )
 
+    def _redact_secret(self, text: str) -> str:
+        """Hide the configured API key in text shown to or logged for users.
+
+        Args:
+            text: Error text that may contain the key, e.g. in a request URL.
+
+        Returns:
+            The text with every occurrence of the API key replaced.
+        """
+        key = self.config.api_key
+        if key:
+            text = text.replace(key, "***")
+        return text
+
     def test_connection(self) -> bool:
         """
         Test if the LLM connection is working.
@@ -720,9 +734,9 @@ class LLMClient:
                 context="This is a connection test.",
             )
         except Exception as e:
-            self.last_error = str(e) or type(e).__name__
+            self.last_error = self._redact_secret(str(e) or type(e).__name__)
             return False
-        if "action" not in result:
+        if not isinstance(result, dict) or "action" not in result:
             self.last_error = f"Unexpected response from {self.model}: {result}"
             return False
         return True

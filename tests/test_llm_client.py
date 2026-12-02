@@ -119,3 +119,29 @@ def test_test_connection_reports_http_error_details():
 
     assert "HTTP 404" in client.last_error
     assert "model: x" in client.last_error
+
+
+def test_test_connection_redacts_api_key():
+    """Verify the API key never appears in the stored error."""
+    client = _claude_client()
+    with patch(
+        "urllib.request.urlopen",
+        side_effect=urllib.error.URLError("bad url https://x.test/?key=k-secret"),
+    ):
+        client.config.api_key = "k-secret"
+        assert client.test_connection() is False
+
+    assert "k-secret" not in client.last_error
+    assert "***" in client.last_error
+
+
+def test_test_connection_rejects_non_dict_response():
+    """Verify a JSON response that isn't an object fails cleanly."""
+    client = _claude_client()
+    with patch(
+        "urllib.request.urlopen",
+        return_value=_ok_body([{"type": "text", "text": "null"}]),
+    ), patch.object(LLMClient, "_parse_response", return_value=None):
+        assert client.test_connection() is False
+
+    assert client.last_error.startswith("Unexpected response")
